@@ -6,9 +6,10 @@ import type { HomeDoc, Room } from './model/types'
 import { useHistory } from './model/useHistory'
 import { HomeView } from './panels/HomeView'
 import { PlanEditor } from './panels/PlanEditor'
-import { ShareDialog } from './panels/ShareDialog'
+import { JoiningDialog, ShareDialog } from './panels/ShareDialog'
 import { ConfirmDialog } from './panels/ui'
-import { parseInvite, useSync } from './sync/useSync'
+import { inviteAction, parseInvite } from './sync/invite'
+import { useSync } from './sync/useSync'
 
 export default function App() {
   const history = useHistory<HomeDoc>(() => loadDoc() ?? newDoc())
@@ -74,9 +75,31 @@ export default function App() {
   const acceptInvite = () => {
     if (!invite) return
     sync.join(invite)
-    setMessage('Joined the shared home.')
+    // Undoing back to this device's old data would push it over the shared home.
+    history.reset(doc)
+    setView('home')
+    setSelectedId(null)
+    setSharing(false)
     closeInvite()
   }
+
+  const inviteStep = invite && inviteAction(invite, sync.state, doc)
+
+  // The app may already be open when a link is followed, which doesn't reload the page.
+  useEffect(() => {
+    const onHash = () => setInvite(parseInvite(location.hash))
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  useEffect(() => {
+    if (inviteStep === 'join') acceptInvite()
+    if (inviteStep === 'already-joined') {
+      setMessage("You're already in this home.")
+      closeInvite()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invite])
 
   const doImport = async (file: File) => {
     try {
@@ -170,6 +193,7 @@ export default function App() {
         <ShareDialog
           state={sync.state}
           status={sync.status}
+          published={sync.published}
           onStart={sync.start}
           onStop={() => {
             sync.stop()
@@ -178,12 +202,13 @@ export default function App() {
           onClose={() => setSharing(false)}
         />
       )}
-      {invite && (
+      {inviteStep === 'confirm' && (
         <ConfirmDialog title="Join shared home?" confirmLabel="Join" onConfirm={acceptInvite} onCancel={closeInvite}>
-          This replaces everything on this device with the shared home. Export a backup first if you want to keep
-          what's here.
+          This replaces everything on this device with the shared home{sync.state && ', and you\'ll leave the one you\'re in now'}.
+          Export a backup first if you want to keep what's here.
         </ConfirmDialog>
       )}
+      {sync.joining && <JoiningDialog status={sync.status} onCancel={sync.stop} />}
       {confirmReset && (
         <ConfirmDialog
           title="Reset everything?"

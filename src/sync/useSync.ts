@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { uid } from '../model/ids'
 import type { HomeDoc } from '../model/types'
 import { SyncEngine, type SyncState } from './engine'
+import type { Invite } from './invite'
 import type { ClientMessage, Entity, ServerMessage } from './protocol'
 
 const STATE_KEY = 'home-hub:sync:v1'
@@ -31,14 +32,8 @@ function randomToken(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export function inviteLink(state: Pick<SyncState, 'homeId' | 'token'>): string {
-  return `${location.origin}/#join=${state.homeId}.${state.token}`
-}
-
-export function parseInvite(hash: string): { homeId: string; token: string } | null {
-  const m = /^#join=([\w-]{8,64})\.([0-9a-f]{32})$/.exec(hash)
-  return m && { homeId: m[1], token: m[2] }
-}
+/** The server has confirmed holding this home's data. */
+const isPublished = (state: SyncState | null) => !!state && Object.keys(state.base).length > 0
 
 /**
  * Keeps `doc` in sync with a shared home on the server (see worker/HomeRoom.ts).
@@ -48,6 +43,7 @@ export function parseInvite(hash: string): { homeId: string; token: string } | n
 export function useSync(doc: HomeDoc, setDoc: (doc: HomeDoc) => void) {
   const [state, setState] = useState<SyncState | null>(loadState)
   const [status, setStatus] = useState<SyncStatus>('off')
+  const [published, setPublished] = useState(() => isPublished(state))
   const engine = useRef<SyncEngine | null>(null)
   const ws = useRef<WebSocket | null>(null)
   const ready = useRef(false)
@@ -76,6 +72,7 @@ export function useSync(doc: HomeDoc, setDoc: (doc: HomeDoc) => void) {
 
     const apply = (next: HomeDoc | null) => {
       saveState(eng.state)
+      setPublished(isPublished(eng.state))
       if (next) {
         docRef.current = next
         setDoc(next)
@@ -148,19 +145,17 @@ export function useSync(doc: HomeDoc, setDoc: (doc: HomeDoc) => void) {
   const begin = useCallback((next: SyncState) => {
     saveState(next)
     setState(next)
+    setPublished(false)
   }, [])
 
-  /** Publishes this device's data as a new shared home. Returns the invite link. */
+  /** Publishes this device's data as a new shared home. */
   const start = useCallback(() => {
-    const next: SyncState = { homeId: uid(), token: randomToken(), seq: 0, base: {}, pending: {}, fresh: false }
-    begin(next)
-    return inviteLink(next)
+    begin({ homeId: uid(), token: randomToken(), seq: 0, base: {}, pending: {}, fresh: false })
   }, [begin])
 
   /** Replaces this device's data with the shared home from an invite. */
   const join = useCallback(
-    (invite: { homeId: string; token: string }) =>
-      begin({ ...invite, seq: 0, base: {}, pending: {}, fresh: true }),
+    (invite: Invite) => begin({ ...invite, seq: 0, base: {}, pending: {}, fresh: true }),
     [begin],
   )
 
@@ -168,7 +163,11 @@ export function useSync(doc: HomeDoc, setDoc: (doc: HomeDoc) => void) {
   const stop = useCallback(() => {
     saveState(null)
     setState(null)
+    setPublished(false)
   }, [])
 
-  return { status, state, start, join, stop }
+  /** Joined, but the shared home hasn't arrived yet, so `doc` is still this device's old data. */
+  const joining = !!state?.fresh && !published
+
+  return { status, state, published, joining, start, join, stop }
 }
