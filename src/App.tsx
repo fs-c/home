@@ -1,28 +1,40 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { HomeScreen, type HomeActions } from './home/HomeScreen'
 import { isTyping } from './lib/dom'
-import { newDoc, updateRoom } from './model/doc'
+import { insertTodo, moveTodo, newDoc, newTodo, setDone, updateRoom, updateTodo } from './model/doc'
 import { clearImages, exportDoc, getImage, importDoc, loadDoc, saveDoc } from './model/persistence'
-import type { HomeDoc, Room } from './model/types'
+import type { HomeDoc, Todo } from './model/types'
 import { useHistory } from './model/useHistory'
-import { HomeView } from './panels/HomeView'
 import { PlanEditor } from './panels/PlanEditor'
 import { JoiningDialog, ShareDialog } from './panels/ShareDialog'
-import { ConfirmDialog } from './panels/ui'
 import { inviteAction, parseInvite } from './sync/invite'
 import { useSync } from './sync/useSync'
+import { useAppHeight } from './ui/hooks'
+import { DownloadIcon, PencilIcon, ResetIcon, UploadIcon } from './ui/icons'
+import { ConfirmDialog, PromptDialog, Toast, type ToastData } from './ui/overlay'
+
+/** Empty notes aren't stored at all, so "no notes" has one representation (which keeps syncing quiet). */
+function tidy<T extends { notes?: string }>(x: T): T {
+  if (x.notes) return x
+  const { notes: _, ...rest } = x
+  return rest as T
+}
 
 export default function App() {
+  useAppHeight()
   const history = useHistory<HomeDoc>(() => loadDoc() ?? newDoc())
   const doc = history.present
+  const docRef = useRef(doc)
+  docRef.current = doc
   const [floorId, setFloorId] = useState(doc.floors[0].id)
   const floor = doc.floors.find((f) => f.id === floorId) ?? doc.floors[0]
   const [view, setView] = useState<'home' | 'plan'>('home')
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const [roomId, setRoomId] = useState<string | null>(null)
+  const [toast, setToast] = useState<ToastData | null>(null)
+  const say = (text: string) => setToast({ text })
   const imageUrls = useImageUrls(doc)
   const importRef = useRef<HTMLInputElement>(null)
-  const [confirmReset, setConfirmReset] = useState(false)
-  const [sharing, setSharing] = useState(false)
+  const [dialog, setDialog] = useState<'reset' | 'rename' | 'share' | null>(null)
   const [invite, setInvite] = useState(() => parseInvite(location.hash))
   const sync = useSync(doc, (next) => history.replace(() => next))
 
@@ -33,29 +45,48 @@ export default function App() {
       try {
         saveDoc(doc)
       } catch {
-        setMessage('Could not save to browser storage.')
+        say('Could not save to browser storage.')
       }
     }, 300)
     return () => clearTimeout(t)
   }, [doc])
 
-  useEffect(() => {
-    if (!message) return
-    const t = setTimeout(() => setMessage(null), 5000)
-    return () => clearTimeout(t)
-  }, [message])
+  // ---------- to-dos ----------
 
-  const changeRoom = (roomId: string, fn: (r: Room) => Room, mergeKey?: string) =>
-    history.commit((d) => updateRoom(d, floor.id, roomId, fn), mergeKey)
+  const { commit } = history
+  const actions: HomeActions = useMemo(() => {
+    const restore = (todos: Todo[]) => () => commit((d) => todos.reduce(insertTodo, d))
+    return {
+      add: (text, target) => {
+        const todo = newTodo(text, target)
+        commit((d) => ({ ...d, todos: [...d.todos, todo] }))
+        return todo.id
+      },
+      // typing is one undo step per field
+      patch: (id, patch) => commit((d) => updateTodo(d, id, (t) => tidy({ ...t, ...patch })), `todo:${id}:${Object.keys(patch)}`),
+      toggle: (id) => commit((d) => updateTodo(d, id, (t) => setDone(t, !t.done))),
+      move: (id, target) => commit((d) => updateTodo(d, id, (t) => moveTodo(t, target))),
+      remove: (id) => {
+        const todo = docRef.current.todos.find((t) => t.id === id)
+        if (!todo) return
+        commit((d) => ({ ...d, todos: d.todos.filter((t) => t.id !== id) }))
+        setToast({ text: 'To-do deleted', action: { label: 'Undo', run: restore([todo]) } })
+      },
+      clearDone: (ids) => {
+        const gone = docRef.current.todos.filter((t) => ids.includes(t.id))
+        if (!gone.length) return
+        commit((d) => ({ ...d, todos: d.todos.filter((t) => !ids.includes(t.id)) }))
+        setToast({ text: gone.length === 1 ? 'Completed to-do cleared' : `${gone.length} completed to-dos cleared`, action: { label: 'Undo', run: restore(gone) } })
+      },
+      patchRoom: (id, patch) => commit((d) => updateRoom(d, id, (r) => tidy({ ...r, ...patch })), `room:${id}:${Object.keys(patch)}`),
+    }
+  }, [commit])
+
+  // ---------- home ----------
 
   const selectFloor = (id: string) => {
     setFloorId(id)
-    setSelectedId(null)
-  }
-
-  const renameHome = () => {
-    const name = prompt('Name', doc.name)
-    if (name?.trim()) history.commit((d) => ({ ...d, name: name.trim() }))
+    setRoomId(null)
   }
 
   const doExport = async () => {
@@ -78,8 +109,8 @@ export default function App() {
     // Undoing back to this device's old data would push it over the shared home.
     history.reset(doc)
     setView('home')
-    setSelectedId(null)
-    setSharing(false)
+    setRoomId(null)
+    setDialog(null)
     closeInvite()
   }
 
@@ -95,7 +126,7 @@ export default function App() {
   useEffect(() => {
     if (inviteStep === 'join') acceptInvite()
     if (inviteStep === 'already-joined') {
-      setMessage("You're already in this home.")
+      say("You're already in this home.")
       closeInvite()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -106,11 +137,10 @@ export default function App() {
       const next = await importDoc(file)
       sync.stop()
       history.reset(next)
-      setFloorId(next.floors[0].id)
-      setSelectedId(null)
-      setMessage(`Imported "${next.name}".`)
+      selectFloor(next.floors[0].id)
+      say(`Imported “${next.name}”.`)
     } catch (e) {
-      setMessage(`Import failed: ${(e as Error).message}`)
+      say(`Import failed: ${(e as Error).message}`)
     }
   }
 
@@ -118,11 +148,10 @@ export default function App() {
     sync.stop()
     const next = newDoc()
     history.reset(next)
-    setFloorId(next.floors[0].id)
-    setSelectedId(null)
-    setConfirmReset(false)
+    selectFloor(next.floors[0].id)
+    setDialog(null)
     void clearImages().catch(() => {})
-    setMessage('Everything was reset.')
+    say('Everything was reset.')
   }
 
   // ---------- keyboard shortcuts ----------
@@ -156,28 +185,36 @@ export default function App() {
           history={history}
           imageUrl={imageUrl}
           registerImage={imageUrls.register}
-          selectedId={selectedId}
-          onSelect={setSelectedId}
+          selectedId={roomId}
+          onSelect={setRoomId}
           onSelectFloor={selectFloor}
-          onMessage={setMessage}
-          onDone={() => setView('home')}
+          onMessage={say}
+          onDone={() => {
+            setRoomId(null)
+            setView('home')
+          }}
         />
       ) : (
-        <HomeView
+        <HomeScreen
           doc={doc}
           floor={floor}
           imageUrl={imageUrl}
-          selectedId={selectedId}
-          onSelect={setSelectedId}
-          onSelectFloor={selectFloor}
-          changeRoom={changeRoom}
-          onEditPlan={() => setView('plan')}
+          roomId={roomId}
+          onSelectRoom={setRoomId}
+          onSelectFloor={setFloorId}
+          actions={actions}
+          onEditPlan={() => {
+            setRoomId(null)
+            setView('plan')
+          }}
+          onShare={() => setDialog('share')}
+          syncStatus={sync.status}
           menu={[
-            { label: 'Rename…', onClick: renameHome },
-            { label: sync.state ? 'Sharing…' : 'Share…', onClick: () => setSharing(true) },
-            { label: 'Import backup…', onClick: () => importRef.current?.click() },
-            { label: 'Export backup', onClick: () => void doExport() },
-            { label: 'Reset…', onClick: () => setConfirmReset(true) },
+            { label: 'Rename home', icon: <PencilIcon />, onClick: () => setDialog('rename') },
+            { label: 'Export backup', icon: <DownloadIcon />, onClick: () => void doExport() },
+            { label: 'Import backup…', icon: <UploadIcon />, onClick: () => importRef.current?.click() },
+            'divider',
+            { label: 'Reset…', icon: <ResetIcon />, danger: true, onClick: () => setDialog('reset') },
           ]}
         />
       )}
@@ -189,7 +226,7 @@ export default function App() {
           e.target.value = ''
         }}
       />
-      {sharing && (
+      {dialog === 'share' && (
         <ShareDialog
           state={sync.state}
           status={sync.status}
@@ -197,9 +234,19 @@ export default function App() {
           onStart={sync.start}
           onStop={() => {
             sync.stop()
-            setSharing(false)
+            setDialog(null)
           }}
-          onClose={() => setSharing(false)}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === 'rename' && (
+        <PromptDialog
+          title="Rename home" label="Name" initial={doc.name}
+          onSubmit={(name) => {
+            commit((d) => ({ ...d, name }))
+            setDialog(null)
+          }}
+          onCancel={() => setDialog(null)}
         />
       )}
       {inviteStep === 'confirm' && (
@@ -209,24 +256,14 @@ export default function App() {
         </ConfirmDialog>
       )}
       {sync.joining && <JoiningDialog status={sync.status} onCancel={sync.stop} />}
-      {confirmReset && (
-        <ConfirmDialog
-          title="Reset everything?"
-          confirmLabel="Reset"
-          danger
-          onConfirm={doReset}
-          onCancel={() => setConfirmReset(false)}
-        >
-          All floors, rooms, notes and uploaded plans will be deleted from this device. This can't be undone, so
+      {dialog === 'reset' && (
+        <ConfirmDialog title="Reset everything?" confirmLabel="Reset" danger onConfirm={doReset} onCancel={() => setDialog(null)}>
+          All to-dos, rooms, notes and uploaded plans will be deleted from this device. This can't be undone, so
           export a backup first if you might want them back. If this home is shared, you'll leave it; the others
           keep their copy.
         </ConfirmDialog>
       )}
-      {message && (
-        <div className="pointer-events-none fixed inset-x-0 top-14 z-50 flex justify-center px-4">
-          <div className="max-w-md rounded-lg bg-stone-900 px-4 py-2 text-sm text-white shadow-lg">{message}</div>
-        </div>
-      )}
+      {toast && <Toast toast={toast} onDone={() => setToast(null)} />}
     </>
   )
 }

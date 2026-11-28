@@ -2,7 +2,8 @@ import type { Tool } from '../editor/PlanCanvas'
 import type { SnapSettings } from '../editor/snapping'
 import { area, fmtArea } from '../lib/geometry'
 import type { Backdrop, Floor } from '../model/types'
-import { Button, Check, Kbd, Section, Slider, inputClass } from './ui'
+import { CloseIcon } from '../ui/icons'
+import { Button, Check, IconButton, Kbd, Section, Slider, Swatch, inputClass } from '../ui/primitives'
 
 /** Everything about the plan that isn't drawing: stencil, scale, floor, snapping. */
 export function PlanSettings({
@@ -28,11 +29,11 @@ export function PlanSettings({
 
   return (
     <>
-      <div className="absolute inset-0 z-20 bg-stone-900/20 md:hidden" onClick={onClose} />
-      <div className="absolute inset-x-0 bottom-0 z-20 max-h-[80%] overflow-y-auto rounded-t-2xl bg-white shadow-xl md:inset-y-0 md:left-0 md:right-auto md:max-h-none md:w-80 md:rounded-none md:border-r md:border-stone-200">
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-stone-200 bg-white px-4 py-2">
-          <h2 className="font-semibold">Plan settings</h2>
-          <button onClick={onClose} className="rounded px-2 py-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700" aria-label="Close">✕</button>
+      <div className="absolute inset-0 z-20 animate-fade-in bg-stone-900/30 md:hidden" onClick={onClose} />
+      <div className="absolute inset-x-0 bottom-0 z-20 max-h-[80%] animate-sheet-in overflow-y-auto overscroll-contain rounded-t-[28px] bg-white shadow-2xl md:inset-y-3 md:left-3 md:right-auto md:max-h-none md:w-80 md:animate-pop-in md:rounded-3xl md:shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_12px_40px_-12px_rgba(0,0,0,0.3)]">
+        <div className="sticky top-0 z-10 flex items-center justify-between bg-white/90 py-2 pl-4 pr-2 backdrop-blur">
+          <h2 className="font-semibold tracking-tight">Plan settings</h2>
+          <IconButton label="Close" onClick={onClose}><CloseIcon /></IconButton>
         </div>
 
         <Section title="Floor">
@@ -73,7 +74,7 @@ export function PlanSettings({
                 <Button variant="ghost" onClick={() => setTool('calibrate')}>Re-measure</Button>
               </div>
             ) : (
-              <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+              <div className="rounded-2xl bg-amber-50 p-3 text-sm text-amber-900">
                 <p>Not set yet – measurements and areas are guesses until you do.</p>
                 <Button variant="primary" className="mt-2 w-full" onClick={() => setTool('calibrate')}>
                   Set scale from a known length
@@ -94,9 +95,9 @@ export function PlanSettings({
                 <li key={r.id}>
                   <button
                     onClick={() => onSelect(r.id)}
-                    className={`flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm ${r.id === selectedId ? 'bg-blue-100' : 'hover:bg-stone-100'}`}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left text-sm transition-colors ${r.id === selectedId ? 'bg-stone-900/5' : 'hover:bg-stone-900/5'}`}
                   >
-                    <span className="h-3 w-3 shrink-0 rounded-sm border border-stone-400" style={{ background: r.color }} />
+                    <Swatch color={r.color} className="h-3 w-3" />
                     <span className="flex-1 truncate">{r.name}</span>
                     <span className="text-xs tabular-nums text-stone-500">{fmtArea(area(r.points))}</span>
                   </button>

@@ -1,15 +1,25 @@
 /** World coordinates are in meters. */
 export type Vec = { x: number; y: number }
 
-export type ItemKind = 'note' | 'todo' | 'link'
+/** An exact spot on a floor. */
+export interface Pin {
+  floorId: string
+  x: number
+  y: number
+}
 
-export interface Item {
+export interface Todo {
   id: string
-  kind: ItemKind
   text: string
-  url?: string
-  done?: boolean
+  /** Free-form context: details, measurements, links. */
+  notes?: string
+  done: boolean
   createdAt: number
+  /** When it was ticked off; orders the completed list. */
+  doneAt?: number
+  /** A whole room it belongs to. Unused while there is a `pin`, whose room follows from where it is. */
+  roomId?: string
+  pin?: Pin
 }
 
 export interface Room {
@@ -17,7 +27,8 @@ export interface Room {
   name: string
   color: string
   points: Vec[]
-  items: Item[]
+  /** Things worth knowing about the room: paint colours, measurements, manuals, … */
+  notes?: string
 }
 
 /** The uploaded plan image used as a tracing stencil. */
@@ -46,7 +57,9 @@ export interface Floor {
 }
 
 export interface HomeDoc {
-  version: 1
+  version: 2
   name: string
   floors: Floor[]
+  /** Ordered by creation. */
+  todos: Todo[]
 }

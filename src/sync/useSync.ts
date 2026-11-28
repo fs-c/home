@@ -3,12 +3,12 @@ import { uid } from '../model/ids'
 import type { HomeDoc } from '../model/types'
 import { SyncEngine, type SyncState } from './engine'
 import type { Invite } from './invite'
-import type { ClientMessage, Entity, ServerMessage } from './protocol'
+import { PROTOCOL_VERSION, type ClientMessage, type Entity, type ServerMessage } from './protocol'
 
 const STATE_KEY = 'home-hub:sync:v1'
 const MAX_BACKOFF_MS = 30_000
 
-export type SyncStatus = 'off' | 'connecting' | 'online' | 'offline' | 'denied'
+export type SyncStatus = 'off' | 'connecting' | 'online' | 'offline' | 'denied' | 'outdated'
 
 function loadState(): SyncState | null {
   try {
@@ -83,7 +83,7 @@ export function useSync(doc: HomeDoc, setDoc: (doc: HomeDoc) => void) {
       setStatus('connecting')
       const proto = location.protocol === 'https:' ? 'wss' : 'ws'
       const socket = (ws.current = new WebSocket(`${proto}://${location.host}/api/homes/${homeId}/ws`))
-      socket.onopen = () => send({ type: 'hello', token, since: eng.state.seq })
+      socket.onopen = () => send({ type: 'hello', token, since: eng.state.seq, v: PROTOCOL_VERSION })
       socket.onmessage = (ev) => {
         const msg = JSON.parse(ev.data) as ServerMessage
         if (msg.type === 'sync') {
@@ -99,9 +99,9 @@ export function useSync(doc: HomeDoc, setDoc: (doc: HomeDoc) => void) {
           apply(eng.receive(msg.changes, msg.seq, docRef.current))
         } else if (msg.type === 'ack') {
           apply(eng.acked(msg.done, msg.lost, msg.seq, docRef.current))
-        } else if (msg.type === 'error' && msg.reason === 'unauthorized') {
+        } else if (msg.type === 'error' && (msg.reason === 'unauthorized' || msg.reason === 'outdated')) {
           closed = true
-          setStatus('denied')
+          setStatus(msg.reason === 'outdated' ? 'outdated' : 'denied')
         }
       }
       socket.onclose = () => {

@@ -1,11 +1,14 @@
+import { migrate } from './migrate'
 import type { HomeDoc } from './types'
 
-const DOC_KEY = 'home-hub:doc:v1'
+const DOC_KEY = 'home-hub:doc:v2'
+/** The first format. It is converted on first load and left in place, as a way back. */
+const LEGACY_DOC_KEY = 'home-hub:doc:v1'
 
 export function loadDoc(): HomeDoc | null {
   try {
-    const raw = localStorage.getItem(DOC_KEY)
-    return raw ? (JSON.parse(raw) as HomeDoc) : null
+    const raw = localStorage.getItem(DOC_KEY) ?? localStorage.getItem(LEGACY_DOC_KEY)
+    return raw ? migrate(JSON.parse(raw)) : null
   } catch {
     return null
   }
@@ -69,9 +72,10 @@ export async function exportDoc(doc: HomeDoc): Promise<Blob> {
 
 export async function importDoc(file: File): Promise<HomeDoc> {
   const data = JSON.parse(await file.text()) as ExportFile
-  if (data.format !== 'home-hub' || !data.doc?.floors) throw new Error('Not a Home Hub export file.')
+  const doc = data.format === 'home-hub' ? migrate(data.doc) : null
+  if (!doc) throw new Error('Not a Home Hub backup file.')
   for (const [id, url] of Object.entries(data.images ?? {})) {
     await putImage(id, await (await fetch(url)).blob())
   }
-  return data.doc
+  return doc
 }

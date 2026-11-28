@@ -16,7 +16,7 @@ export interface MapSettings {
   /** Selected room's floor rises by this much. */
   selectedLift: number
   // look
-  /** How much rooms without open TODOs fade towards white (0–1). */
+  /** How much rooms without open to-dos fade towards white (0–1). */
   idleFade: number
   // light
   ambient: number
@@ -88,7 +88,7 @@ export const SETTING_GROUPS: { title: string; numbers?: Num[]; bools?: Bool[] }[
   },
   {
     title: 'Look',
-    numbers: [{ key: 'idleFade', label: 'Fade rooms without TODOs', min: 0, max: 1, step: 0.05 }],
+    numbers: [{ key: 'idleFade', label: 'Fade rooms without to-dos', min: 0, max: 1, step: 0.05 }],
   },
   {
     title: 'Light',

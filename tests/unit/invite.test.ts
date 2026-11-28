@@ -5,7 +5,7 @@ import { inviteAction, parseInvite } from '../../src/sync/invite'
 const token = '0123456789abcdef0123456789abcdef'
 const invite = { homeId: 'home-1234', token }
 
-const blank = (): HomeDoc => ({ version: 1, name: 'My Home', floors: [{ id: 'f1', name: 'Ground', rooms: [] }] })
+const blank = (): HomeDoc => ({ version: 2, name: 'My Home', floors: [{ id: 'f1', name: 'Ground', rooms: [] }], todos: [] })
 
 describe('parseInvite', () => {
   it('reads a valid fragment and rejects anything else', () => {
@@ -22,7 +22,13 @@ describe('inviteAction', () => {
 
   it('asks first when the device has rooms', () => {
     const doc = blank()
-    doc.floors[0].rooms.push({ id: 'r1', name: 'Kitchen', color: '#fff', points: [], items: [] })
+    doc.floors[0].rooms.push({ id: 'r1', name: 'Kitchen', color: '#fff', points: [] })
+    expect(inviteAction(invite, null, doc)).toBe('confirm')
+  })
+
+  it('asks first when the device has to-dos but no plan', () => {
+    const doc = blank()
+    doc.todos.push({ id: 't1', text: 'Buy bulbs', done: false, createdAt: 1 })
     expect(inviteAction(invite, null, doc)).toBe('confirm')
   })
 

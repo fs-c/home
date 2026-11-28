@@ -15,6 +15,6 @@ export function parseInvite(hash: string): Invite | null {
 /** What opening an invite should do: joining replaces this device's data, so only ask if there's something to lose. */
 export function inviteAction(invite: Invite, current: Invite | null, doc: HomeDoc): 'already-joined' | 'join' | 'confirm' {
   if (current?.homeId === invite.homeId && current.token === invite.token) return 'already-joined'
-  const blank = doc.floors.every((f) => !f.rooms.length && !f.backdrop)
+  const blank = !doc.todos.length && doc.floors.every((f) => !f.rooms.length && !f.backdrop)
   return !current && blank ? 'join' : 'confirm'
 }

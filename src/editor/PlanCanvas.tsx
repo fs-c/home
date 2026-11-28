@@ -10,8 +10,8 @@ import { uid } from '../model/ids'
 import type { Floor, Room, Vec } from '../model/types'
 import { mainFrame, snapPoint, targetsFrom, type Guide, type SnapResult, type SnapSettings } from './snapping'
 import { backdropCorners, backdropTransform } from '../model/backdrop'
-import { CompassIcon, FitIcon, MinusIcon, PlusIcon } from '../panels/icons'
-import { MapButton, MapControls } from '../panels/ui'
+import { CompassIcon, FitIcon, MinusIcon, PlusIcon } from '../ui/icons'
+import { MapButton, MapControls } from '../ui/primitives'
 
 export type Tool = 'select' | 'polygon' | 'calibrate'
 export type Mode = 'plan' | 'home'
@@ -73,7 +73,9 @@ interface Props {
   commit: (fn: (f: Floor) => Floor) => void
   replace: (fn: (f: Floor) => Floor) => void
   checkpoint: () => void
-  openTodoCount: (room: Room) => number
+  openTodoCount?: (room: Room) => number
+  /** Where to-dos are pinned on this floor: shown while editing, so the plan isn't changed blindly. */
+  pins?: Vec[]
   /** Camera tilt (radians) outside the editor: 0 looks straight down, larger shows half-height walls. */
   pitch?: number
 }
@@ -297,7 +299,7 @@ export function PlanCanvas(props: Props) {
     const rooms: Room[] = []
     for (const q of parts) {
       const f = { ...floor, rooms: [...floor.rooms, ...rooms] }
-      rooms.push({ id: uid(), name: nextRoomName(f), color: nextRoomColor(f), points: q, items: [] })
+      rooms.push({ id: uid(), name: nextRoomName(f), color: nextRoomColor(f), points: q })
     }
     props.commit((f) => ({ ...f, rooms: [...f.rooms, ...rooms] }))
     props.onSelect(rooms[0].id)
@@ -307,7 +309,7 @@ export function PlanCanvas(props: Props) {
   /** Replace a room by two pieces; the bigger one keeps its identity (name, notes, colour). */
   const splitRoom = (room: Room, pieces: [Vec[], Vec[]]) => {
     const [big, small] = area(pieces[0]) >= area(pieces[1]) ? pieces : [pieces[1], pieces[0]]
-    const newRoom: Room = { id: uid(), name: nextRoomName(floor), color: nextRoomColor(floor), points: small, items: [] }
+    const newRoom: Room = { id: uid(), name: nextRoomName(floor), color: nextRoomColor(floor), points: small }
     props.commit((f) => ({
       ...f,
       rooms: f.rooms.flatMap((r) => (r.id === room.id ? [{ ...r, points: big }, newRoom] : [r])),
@@ -674,7 +676,7 @@ export function PlanCanvas(props: Props) {
     const isSel = room.id === selectedId
     const isHover = hover?.endsWith(room.id)
     const lp = S(labelPoint(room.points))
-    const open = props.openTodoCount(room)
+    const open = props.openTodoCount?.(room) ?? 0
     // the small map outside the editor has no room for labels of small rooms
     const rb = bounds(room.points.map(S))
     const showName = editing || (rb.maxX - rb.minX > room.name.length * 7 + 8 && rb.maxY - rb.minY > 40)
@@ -941,6 +943,10 @@ export function PlanCanvas(props: Props) {
         )}
         {floorEls}
         {wallEls}
+        {editing && props.pins?.map((p, i) => {
+          const q = S(p)
+          return <circle key={i} cx={q.x} cy={q.y} r={4.5} strokeWidth={1.5} className="pointer-events-none fill-stone-800 stroke-white" />
+        })}
         {labelEls}
         {handleEls}
         {guideEls}
@@ -951,13 +957,13 @@ export function PlanCanvas(props: Props) {
 
       {actions.length > 0 && (
         <div className="absolute inset-x-0 bottom-14 flex justify-center px-3">
-          <div className="flex gap-1 rounded-xl border border-stone-300 bg-white p-1 shadow-md">
+          <div className="flex animate-rise-in gap-1 rounded-2xl bg-white p-1 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_8px_24px_-6px_rgba(0,0,0,0.25)]">
             {actions.map((a) => (
               <button
                 key={a.label}
                 onClick={a.onClick}
                 disabled={a.disabled}
-                className={`rounded-lg px-3 py-2 text-sm font-medium disabled:opacity-40 ${a.primary ? 'bg-blue-600 text-white' : 'text-stone-700 hover:bg-stone-100'}`}
+                className={`rounded-xl px-3 py-2 text-sm font-medium transition-colors disabled:opacity-40 ${a.primary ? 'bg-stone-900 text-white' : 'text-stone-700 hover:bg-stone-900/5'}`}
               >
                 {a.label}
               </button>

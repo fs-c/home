@@ -1,5 +1,5 @@
 import type { HomeDoc } from '../model/types'
-import { build, flatten } from './entities'
+import { build, flatten, type Draft } from './entities'
 import type { Entity } from './protocol'
 
 /** Everything the engine needs to survive a reload (kept in localStorage by the caller). */
@@ -46,20 +46,34 @@ export class SyncEngine {
     return this.lastTs
   }
 
-  /** Call after every local doc change. Returns the ops that became pending. */
+  /**
+   * Call after every local doc change. Returns the ops that became pending.
+   *
+   * Entities the server holds in an older format differ from the doc in form only (`build` converted
+   * them). Writing the converted form back must not count as an edit, or a device that was behind
+   * when it got the new version would overwrite what others did since: such ops keep the timestamp
+   * of what they replace.
+   */
   localChanged(doc: HomeDoc): Entity[] {
     if (this.state.fresh) return []
     const eff = this.effective()
     const local = flatten(doc)
+    let converted: Map<string, Draft> | undefined
+    /** The entity as the doc would have it if nothing had been edited locally. */
+    const unedited = (id: string) => (converted ??= flatten(build(eff.values(), doc))).get(id)
     const ops: Entity[] = []
     for (const [id, d] of local) {
       const cur = eff.get(id)
       if (cur && !cur.deleted && cur.parent === d.parent && same(cur.data, d.data)) continue
-      ops.push({ ...d, ts: this.tick() })
+      const was = cur && !cur.deleted ? unedited(id) : undefined
+      const formOnly = !!was && was.parent === d.parent && same(was.data, d.data)
+      ops.push({ ...d, ts: formOnly ? cur!.ts : this.tick() })
     }
     for (const [id, cur] of eff) {
       if (cur.deleted || local.has(id)) continue
-      ops.push({ id, kind: cur.kind, parent: cur.parent, deleted: true, ts: this.tick() })
+      // not part of the converted state either (an old note that is now a line of its room's notes,
+      // say): its removal is conversion as well
+      ops.push({ id, kind: cur.kind, parent: cur.parent, deleted: true, ts: unedited(id) ? this.tick() : cur.ts })
     }
     for (const op of ops) this.state.pending[op.id] = op
     return ops

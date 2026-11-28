@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 import {
-  MAX_MESSAGE_BYTES, MAX_OPS,
+  MAX_MESSAGE_BYTES, MAX_OPS, PROTOCOL_VERSION,
   type ClientMessage, type Entity, type EntityKind, type ServerMessage,
 } from '../src/sync/protocol'
 
@@ -57,8 +57,11 @@ export class HomeRoom extends DurableObject {
     this.fail(ws, ws.deserializeAttachment()?.authed ? 'bad-request' : 'unauthorized')
   }
 
-  private hello(ws: WebSocket, { token, since }: Extract<ClientMessage, { type: 'hello' }>) {
+  private hello(ws: WebSocket, { token, since, v }: Extract<ClientMessage, { type: 'hello' }>) {
     if (typeof token !== 'string' || token.length < 16 || typeof since !== 'number') return this.fail(ws, 'bad-request')
+    // Clients from before versions existed only stop retrying when told `unauthorized`.
+    if (typeof v !== 'number') return this.fail(ws, 'unauthorized')
+    if (v < PROTOCOL_VERSION) return this.fail(ws, 'outdated')
     const stored = this.sql.exec<{ value: string }>(`SELECT value FROM meta WHERE key = 'token'`).toArray()[0]?.value
     if (stored === undefined) this.sql.exec(`INSERT INTO meta VALUES ('token', ?)`, token)
     else if (stored !== token) return this.fail(ws, 'unauthorized')

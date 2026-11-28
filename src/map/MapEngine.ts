@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { cssColor } from '../lib/dom'
-import { bounds, labelPoint } from '../lib/geometry'
+import { bounds, labelPoint, pointInPolygon } from '../lib/geometry'
 import type { Floor, Room, Vec } from '../model/types'
 import { slabGeometry, wallGeometry } from './geometry3d'
 import type { MapSettings } from './settings'
@@ -12,6 +12,26 @@ export interface MapData {
   settings: MapSettings
   /** The original plan image, drawn on the floor when set. */
   backdropUrl?: string
+}
+
+/** A to-do with an exact spot on this floor. */
+export interface MapPin {
+  id: string
+  x: number
+  y: number
+  /** Shown on hover, and read out. */
+  title: string
+  /** The to-do that is open in the list. */
+  selected?: boolean
+  /** A spot that is being chosen for a to-do that doesn't exist yet. */
+  draft?: boolean
+  done?: boolean
+}
+
+/** What is under a tap: the room, and the spot on the floor (null when that is far off the plan, or a label was tapped). */
+export interface MapHit {
+  roomId: string | null
+  pos: Vec | null
 }
 
 export interface ViewState {
@@ -38,8 +58,17 @@ type Frame = { off: Pt; floating: boolean }
 const KEYFRAMES = 5
 
 interface Callbacks {
-  onSelect: (roomId: string | null) => void
+  onTap: (hit: MapHit) => void
+  /** A press held in place, or a right click: "put something here". */
+  onLongPress: (hit: MapHit) => void
+  onPin: (id: string) => void
   onView: (v: ViewState) => void
+}
+
+interface PinEl {
+  el: HTMLButtonElement
+  data: MapPin
+  anchor: THREE.Vector3
 }
 
 interface Label {
@@ -102,6 +131,11 @@ export const labelDebug = { snapshot: '' }
 
 const RAD = Math.PI / 180
 const TAP_SLOP = 6
+const HOLD_MS = 450
+/** Size of a pin on screen, tip at the bottom centre; labels keep clear of it. */
+const PIN_W = 24
+const PIN_H = 31
+const PIN_SVG = `<svg viewBox="0 0 28 36" width="${PIN_W}" height="${PIN_H}" class="relative block overflow-visible drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.3)]"><path d="M14 35S3 23.5 3 13.5a11 11 0 0 1 22 0C25 23.5 14 35 14 35Z" fill="currentColor" stroke="white" stroke-width="1.75"/><circle cx="14" cy="13.5" r="4" fill="white"/></svg>`
 const WARM_WHITE = new THREE.Color('#faf7f2')
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
@@ -125,7 +159,11 @@ export class MapEngine {
   private roomMeshes: THREE.Mesh[] = []
   private labels: Label[] = []
   private leaders: SVGSVGElement | null = null
+  private pins = new Map<string, PinEl>()
+  private pinKey = ''
   private controlCount = 0
+  private leftControlCount = 0
+  private hold = 0
   private tmp = new THREE.Vector3()
 
   private data: MapData | null = null
@@ -153,10 +191,20 @@ export class MapEngine {
   private autoFit = true
 
   private pointers = new Map<number, Pt>()
-  private tap: { x: number; y: number; t: number; moved: boolean; single: boolean } | null = null
+  private tap: { x: number; y: number; t: number; moved: boolean; single: boolean; held?: boolean } | null = null
   private lastTap: { x: number; y: number; t: number } | null = null
 
-  constructor(private host: HTMLElement, private labelHost: HTMLElement, private cb: Callbacks) {
+  /**
+   * Pins get their own layers, `pinHosts`: one underneath `labelHost` (a label over a pin still
+   * reads, a pin over a label doesn't) and one on top of it, for the pin that is picked out. Unlike
+   * labels they needn't be clipped to the map: a pin by the far wall may stick out over the top edge.
+   */
+  constructor(
+    private host: HTMLElement,
+    private labelHost: HTMLElement,
+    private pinHosts: { below: HTMLElement; above: HTMLElement },
+    private cb: Callbacks,
+  ) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.renderer.toneMapping = THREE.NeutralToneMapping
@@ -191,8 +239,11 @@ export class MapEngine {
 
   dispose() {
     cancelAnimationFrame(this.raf)
+    clearTimeout(this.hold)
     this.ro.disconnect()
     this.clear()
+    this.pinHosts.below.replaceChildren()
+    this.pinHosts.above.replaceChildren()
     this.textures.forEach((t) => t.dispose())
     this.ground.geometry.dispose()
     ;(this.ground.material as THREE.Material).dispose()
@@ -264,6 +315,65 @@ export class MapEngine {
     this.autoFit = true
     this.apply(commit)
     if (commit) this.requestRender()
+  }
+
+  /** The to-dos pinned to this floor. Cheap compared to `setData`: the scene stays as it is. */
+  setPins(pins: MapPin[]) {
+    const next = new Map<string, PinEl>()
+    for (const p of pins) {
+      let e = this.pins.get(p.id)
+      if (!e) {
+        const el = document.createElement('button')
+        el.type = 'button'
+        el.innerHTML = `<span class="absolute bottom-0 left-1/2 h-4 w-4 -translate-x-1/2 translate-y-1/2 rounded-full bg-blue-500"></span><span class="block origin-bottom animate-pin-drop">${PIN_SVG}</span>`
+        el.addEventListener('click', () => this.cb.onPin(e!.data.id))
+        // once it has dropped in, it shouldn't do so again when it changes layers
+        const drop = el.lastElementChild!
+        drop.addEventListener('animationend', () => drop.classList.remove('animate-pin-drop'), { once: true })
+        e = { el, data: p, anchor: new THREE.Vector3() }
+      }
+      const layer = p.selected || p.draft ? this.pinHosts.above : this.pinHosts.below
+      if (e.el.parentElement !== layer) layer.append(e.el)
+      e.data = p
+      e.el.title = p.title
+      e.el.setAttribute('aria-label', p.title)
+      const tone = p.draft || p.selected ? 'text-blue-600' : p.done ? 'text-stone-400' : 'text-stone-800'
+      // 36×44 to be easy to hit; the pin itself sits at its bottom centre
+      e.el.className = `absolute left-0 top-0 flex h-11 w-9 items-end justify-center will-change-transform ${tone} ${p.draft ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'}`
+      const [pulse, body] = e.el.children as unknown as HTMLElement[]
+      pulse.style.display = p.draft ? '' : 'none'
+      pulse.classList.toggle('animate-pin-pulse', !!p.draft)
+      body.style.transition = 'scale 0.25s cubic-bezier(0.34, 1.56, 0.64, 1)'
+      body.style.scale = `calc(var(--pin-scale, 1) * ${p.selected || p.draft ? 1.25 : 1})`
+      next.set(p.id, e)
+    }
+    for (const [id, e] of this.pins) if (!next.has(id)) e.el.remove()
+    this.pins = next
+    this.anchorPins()
+    // labels keep clear of pins, so they need laying out again when pins are somewhere else
+    const key = pins.map((p) => [p.id, p.x, p.y]).join()
+    if (key !== this.pinKey) this.keyframes = null
+    this.pinKey = key
+    this.requestRender()
+  }
+
+  /** How many buttons sit in the bottom left corner, for labels to keep clear of. */
+  setLeftControls(count: number) {
+    if (count === this.leftControlCount) return
+    this.leftControlCount = count
+    this.keyframes = null
+    this.requestRender()
+  }
+
+  setCursor(cursor: string) {
+    this.renderer.domElement.style.cursor = cursor
+  }
+
+  /** Makes sure a spot on the floor is on screen, by going back to the whole plan if it isn't. */
+  reveal(p: Vec) {
+    if (this.autoFit || !this.size.w) return
+    const a = this.project(new THREE.Vector3(p.x, 0, p.y))
+    if (a.x < 16 || a.y < PIN_H + 8 || a.x > this.size.w - 16 || a.y > this.size.h - 8) this.fit()
   }
 
   resetRotation() {
@@ -343,6 +453,17 @@ export class MapEngine {
     this.sun.shadow.radius = s.shadowSoftness
     this.sun.shadow.intensity = s.shadowStrength + 0.2
     this.updateSun()
+    this.anchorPins()
+  }
+
+  /** Pins stand on the floor, which is higher in the selected room. */
+  private anchorPins() {
+    const d = this.data
+    const sel = d?.floor.rooms.find((r) => r.id === d.selectedId)
+    for (const e of this.pins.values()) {
+      const lifted = !!sel && pointInPolygon(e.data, sel.points)
+      e.anchor.set(e.data.x, lifted ? d!.settings.selectedLift : 0, e.data.y)
+    }
   }
 
   private addBackdrop(bd: NonNullable<Floor['backdrop']>, url: string) {
@@ -383,7 +504,7 @@ export class MapEngine {
     }
     pill.style.background = selected ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.6)'
     pill.style.boxShadow = selected ? '0 1px 4px rgba(0,0,0,0.14)' : 'none'
-    pill.addEventListener('click', () => this.cb.onSelect(room.id))
+    pill.addEventListener('click', () => this.cb.onTap({ roomId: room.id, pos: null }))
     el.append(pill)
     this.labelHost.append(el)
 
@@ -477,15 +598,37 @@ export class MapEngine {
   private onDown = (e: PointerEvent) => {
     this.renderer.domElement.setPointerCapture(e.pointerId)
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    if (this.pointers.size === 1) this.tap = { x: e.clientX, y: e.clientY, t: performance.now(), moved: false, single: true }
-    else if (this.tap) this.tap.single = false
+    clearTimeout(this.hold)
+    if (this.pointers.size === 1) {
+      this.tap = { x: e.clientX, y: e.clientY, t: performance.now(), moved: false, single: true }
+      if (e.button === 0) this.hold = window.setTimeout(this.onHold, HOLD_MS)
+    } else if (this.tap) this.tap.single = false
+  }
+
+  private onHold = () => {
+    const tap = this.tap
+    if (!tap || tap.moved || !tap.single) return
+    tap.held = true
+    this.longPress(tap.x, tap.y)
+  }
+
+  private longPress(x: number, y: number) {
+    const hit = this.hit(x, y)
+    if (!hit.pos) return
+    navigator.vibrate?.(12)
+    this.cb.onLongPress(hit)
   }
 
   private onMove = (e: PointerEvent) => {
     const prev = this.pointers.get(e.pointerId)
     if (!prev) return
     const now = { x: e.clientX, y: e.clientY }
-    if (this.tap && Math.hypot(now.x - this.tap.x, now.y - this.tap.y) > TAP_SLOP) this.tap.moved = true
+    if (this.tap && !this.tap.moved && Math.hypot(now.x - this.tap.x, now.y - this.tap.y) > TAP_SLOP) {
+      this.tap.moved = true
+      clearTimeout(this.hold)
+    }
+    // the press has turned into a long press: what follows is not a drag
+    if (this.tap?.held) return
     if (this.pointers.size === 1) {
       this.pointers.set(e.pointerId, now)
       if (!this.tap?.moved) return
@@ -510,10 +653,13 @@ export class MapEngine {
 
   private onUp = (e: PointerEvent) => {
     if (!this.pointers.delete(e.pointerId)) return
+    clearTimeout(this.hold)
     const tap = this.tap
     if (this.pointers.size > 0 || !tap) return
     this.tap = null
-    if (e.type === 'pointercancel' || !tap.single || tap.moved || performance.now() - tap.t > 500) return
+    if (e.type === 'pointercancel' || !tap.single || tap.moved || tap.held) return
+    if (e.pointerType === 'mouse' && e.button === 2) return this.longPress(tap.x, tap.y)
+    if (performance.now() - tap.t > 500) return
     const now = performance.now()
     if (this.lastTap && now - this.lastTap.t < 320 && Math.hypot(tap.x - this.lastTap.x, tap.y - this.lastTap.y) < 30) {
       this.lastTap = null
@@ -521,7 +667,7 @@ export class MapEngine {
       return
     }
     this.lastTap = { x: tap.x, y: tap.y, t: now }
-    this.cb.onSelect(this.pick(tap.x, tap.y))
+    this.cb.onTap(this.hit(tap.x, tap.y))
   }
 
   private onWheel = (e: WheelEvent) => {
@@ -531,11 +677,18 @@ export class MapEngine {
     else this.move(p, { x: p.x - e.deltaX, y: p.y - e.deltaY })
   }
 
-  /** The room whose floor is under a screen position (walls don't take taps). */
-  private pick(x: number, y: number): string | null {
+  /** The room whose floor is under a screen position (walls don't take taps), and the spot on it. */
+  private hit(x: number, y: number): MapHit {
     const r = this.renderer.domElement.getBoundingClientRect()
     this.raycaster.setFromCamera(new THREE.Vector2(((x - r.left) / r.width) * 2 - 1, -((y - r.top) / r.height) * 2 + 1), this.camera)
-    return this.raycaster.intersectObjects(this.roomMeshes, false)[0]?.object.userData.roomId ?? null
+    const room = this.raycaster.intersectObjects(this.roomMeshes, false)[0]
+    if (room) return { roomId: room.object.userData.roomId, pos: { x: room.point.x, y: room.point.z } }
+    // off the rooms: anywhere on the ground that is still near the plan (a garden, a landing)
+    const g = this.raycaster.ray.intersectPlane(this.groundPlane, new THREE.Vector3())
+    const { minX, maxX, minZ, maxZ } = this.bbox
+    const m = Math.max(maxX - minX, maxZ - minZ) / 2
+    const near = g && g.x > minX - m && g.x < maxX + m && g.z > minZ - m && g.z < maxZ + m
+    return { roomId: null, pos: near ? { x: g.x, y: g.z } : null }
   }
 
   // ---------- drawing ----------
@@ -569,6 +722,17 @@ export class MapEngine {
     this.updateSun()
     this.renderer.render(this.scene, this.camera)
     this.placeLabels()
+    // on the strip that is left of a collapsed map, full-size pins would crowd out the plan
+    const collapses = this.scrollModel?.heightAt(0) !== undefined
+    const pinScale = String(collapses ? 1 - 0.3 * clamp(this.scrollT, 0, 1) : 1)
+    this.pinHosts.below.style.setProperty('--pin-scale', pinScale)
+    this.pinHosts.above.style.setProperty('--pin-scale', pinScale)
+    for (const e of this.pins.values()) {
+      const a = this.project(e.anchor)
+      e.el.style.transform = `translate(${a.x}px, ${a.y}px) translate(-50%, -100%)`
+      // pins further down the screen are closer, so they go on top
+      e.el.style.zIndex = String(Math.round(a.y))
+    }
   }
 
   private project(v: THREE.Vector3): Pt {
@@ -584,6 +748,8 @@ export class MapEngine {
   private placeLabels() {
     const model = this.scrollModel
     const h0 = model?.heightAt(0), h1 = model?.heightAt(1)
+    // a map that has (or would have) no height has nothing to lay out, and no aspect ratio to do it with
+    if (!this.size.h || h0 === 0 || h1 === 0) return
     if (!model || !this.autoFit || h0 === undefined || h1 === undefined || !this.size.w) {
       for (const r of this.layoutLabels()) this.paintLabel(r.l, r.a, r.pos, r.floating ? 1 : 0)
       return
@@ -669,11 +835,22 @@ export class MapEngine {
     const taken: Rect[] = items.filter((i) => i.fits).map((i) => boxOf(i.a, i.l))
     // keep clear of the map buttons in the bottom right corner (36px each, 12px from the edges)
     if (this.controlCount) taken.push({ x0: w - 52, y0: h - 12 - 36 * this.controlCount - 4, x1: w, y1: h })
+    if (this.leftControlCount) taken.push({ x0: 0, y0: h - 12 - 36 * this.leftControlCount - 4, x1: 52, y1: h })
+    const pinRects: Rect[] = [...this.pins.values()].map((e) => {
+      const a = project(e.anchor)
+      return { x0: a.x - PIN_W / 2, y0: a.y - PIN_H, x1: a.x + PIN_W / 2, y1: a.y }
+    })
 
     // direction "away from the building", measured from the centre of everything on screen
     const all = polys.flat()
-    const cx = all.length ? (Math.min(...all.map((p) => p.x)) + Math.max(...all.map((p) => p.x))) / 2 : w / 2
-    const cy = all.length ? (Math.min(...all.map((p) => p.y)) + Math.max(...all.map((p) => p.y))) / 2 : h / 2
+    // how far outside the plan labels go at most
+    const FRAME = 36
+    const xs = all.map((p) => p.x), ys = all.map((p) => p.y)
+    const frame: Rect = all.length
+      ? { x0: Math.min(...xs) - FRAME, y0: Math.min(...ys) - FRAME, x1: Math.max(...xs) + FRAME, y1: Math.max(...ys) + FRAME }
+      : { x0: 0, y0: 0, x1: w, y1: h }
+    const cx = (frame.x0 + frame.x1) / 2
+    const cy = (frame.y0 + frame.y1) / 2
 
     const floating = items
       .filter((i) => !i.fits)
@@ -686,6 +863,7 @@ export class MapEngine {
       lineLine: 120, // the leader crosses another leader (each)
       lineLabel: 300, // the leader runs through another label, or another leader through this label (each)
       move: 1.5, // per px the label's offset from its anchor differs from the reference layout
+      coverPin: 80, // the label sits on a pin: worth a small detour, but not a long leader
     }
     const inView = (r: Rect) => r.x0 >= MARGIN && r.y0 >= MARGIN && r.x1 <= w - MARGIN && r.y1 <= h - MARGIN
     type Item = (typeof items)[number]
@@ -702,6 +880,7 @@ export class MapEngine {
         // the visible leader: from the dot to the nearest edge of the label
         dist: Math.hypot(Math.max(r.x0 - it.a.x, 0, it.a.x - r.x1), Math.max(r.y0 - it.a.y, 0, it.a.y - r.y1)),
         coverRoom: polys.some((poly) => rectHitsPoly(r, poly)) ? W.coverRoom : 0,
+        coverPin: pinRects.some((pin) => rectsOverlap(r, pin, 2)) ? W.coverPin : 0,
         lineRoom: W.lineRoom * items.filter((o) => o !== it && segHitsPoly(it.a, p, o.poly)).length,
         move: (() => {
           const off = prevOff(it)
@@ -731,7 +910,9 @@ export class MapEngine {
       const { l, a } = it
       const spots: Pt[] = []
       if (edge) {
-        const x0 = MARGIN + l.w / 2, x1 = w - MARGIN - l.w / 2, y0 = MARGIN + l.h / 2, y1 = h - MARGIN - l.h / 2
+        // along the border of the screen, or of a frame around the plan where the screen is much bigger than it
+        const x0 = Math.max(MARGIN + l.w / 2, frame.x0 - l.w / 2), x1 = Math.min(w - MARGIN - l.w / 2, frame.x1 + l.w / 2)
+        const y0 = Math.max(MARGIN + l.h / 2, frame.y0 - l.h / 2), y1 = Math.min(h - MARGIN - l.h / 2, frame.y1 + l.h / 2)
         for (let x = x0; x <= x1; x += 10) spots.push({ x, y: y0 }, { x, y: y1 })
         for (let y = y0; y <= y1; y += 10) spots.push({ x: x0, y }, { x: x1, y })
       } else {

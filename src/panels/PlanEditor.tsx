@@ -4,7 +4,7 @@ import type { SnapSettings } from '../editor/snapping'
 import { isTyping } from '../lib/dom'
 import { add, area, dist, fmtArea, mul, rotate, sub } from '../lib/geometry'
 import { loadPlanFile } from '../lib/loadPlanFile'
-import { newFloor, ROOM_COLORS, updateFloor, updateRoom } from '../model/doc'
+import { carryTodos, newFloor, ROOM_COLORS, updateFloor, updateRoom } from '../model/doc'
 import { uid } from '../model/ids'
 import { putImage } from '../model/persistence'
 import type { Backdrop, Floor, HomeDoc, Room, Vec } from '../model/types'
@@ -12,9 +12,9 @@ import type { useHistory } from '../model/useHistory'
 import { CalibrateDialog, straightenAngle } from './CalibrateDialog'
 import { PlanSettings } from './PlanSettings'
 import { ToolHint, Toolbar, TOOLS } from './Toolbar'
-import { Button, FloorTabs, inputClass } from './ui'
-
-const openTodoCount = (r: Room) => r.items.filter((i) => i.kind === 'todo' && !i.done).length
+import { CloseIcon, TrashIcon } from '../ui/icons'
+import { ConfirmDialog, Sheet } from '../ui/overlay'
+import { Button, FloorTabs, IconButton, inputClass } from '../ui/primitives'
 
 /** Full-screen floor plan editor: mostly used once while setting up, then for small fixes. */
 export function PlanEditor({
@@ -37,16 +37,27 @@ export function PlanEditor({
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [drawWithoutPlan, setDrawWithoutPlan] = useState(false)
   const [calibration, setCalibration] = useState<[Vec, Vec] | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [fitRequest, setFitRequest] = useState<{ n: number; focus?: Vec[] }>({ n: 0 })
   const refit = (focus?: Vec[]) => setFitRequest((r) => ({ n: r.n + 1, focus }))
   const fileRef = useRef<HTMLInputElement>(null)
 
   const selected = floor.rooms.find((r) => r.id === selectedId) ?? null
 
-  const commitFloor = useCallback((fn: (f: Floor) => Floor) => history.commit((d) => updateFloor(d, floor.id, fn)), [history.commit, floor.id])
-  const replaceFloor = useCallback((fn: (f: Floor) => Floor) => history.replace((d) => updateFloor(d, floor.id, fn)), [history.replace, floor.id])
+  // to-dos stay with the plan as it changes: see `carryTodos`
+  const commitFloor = useCallback((fn: (f: Floor) => Floor) => history.commit((d) => carryTodos(d, updateFloor(d, floor.id, fn))), [history.commit, floor.id])
+  /** The doc when the drag in progress began: every step of a drag is measured from there. */
+  const dragStart = useRef(doc)
+  const latest = useRef(doc)
+  latest.current = doc
+  const checkpoint = useCallback(() => {
+    dragStart.current = latest.current
+    history.checkpoint()
+  }, [history.checkpoint])
+  const replaceFloor = useCallback((fn: (f: Floor) => Floor) => history.replace((d) => carryTodos(dragStart.current, updateFloor(d, floor.id, fn))), [history.replace, floor.id])
   const changeRoom = (room: Room) => (fn: (r: Room) => Room, mergeKey?: string) =>
-    history.commit((d) => updateRoom(d, floor.id, room.id, fn), mergeKey)
+    history.commit((d) => updateRoom(d, room.id, fn), mergeKey)
+  const pins = doc.todos.flatMap((t) => (t.pin?.floorId === floor.id && !t.done ? [t.pin] : []))
   const patchBackdrop = (patch: Partial<Backdrop>) =>
     commitFloor((f) => (f.backdrop ? { ...f, backdrop: { ...f.backdrop, ...patch } } : f))
 
@@ -83,16 +94,19 @@ export function PlanEditor({
     const turn = straighten ? straightenAngle(a, b) : 0
     const o = { x: bd.x, y: bd.y }
     const mapPt = (p: Vec) => add(o, mul(rotate(sub(p, o), turn), f))
-    // Rooms were traced on the stencil, so they scale and rotate with it.
-    commitFloor((fl) => ({
-      ...fl,
-      backdrop: fl.backdrop && {
-        ...fl.backdrop,
-        scale: fl.backdrop.scale * f,
-        rotation: (fl.backdrop.rotation ?? 0) + turn,
-        calibrated: true,
-      },
-      rooms: fl.rooms.map((r) => ({ ...r, points: r.points.map(mapPt) })),
+    // Rooms were traced on the stencil, so they scale and rotate with it; and pinned to-dos with them.
+    history.commit((d) => ({
+      ...updateFloor(d, floor.id, (fl) => ({
+        ...fl,
+        backdrop: fl.backdrop && {
+          ...fl.backdrop,
+          scale: fl.backdrop.scale * f,
+          rotation: (fl.backdrop.rotation ?? 0) + turn,
+          calibrated: true,
+        },
+        rooms: fl.rooms.map((r) => ({ ...r, points: r.points.map(mapPt) })),
+      })),
+      todos: d.todos.map((t) => (t.pin?.floorId === floor.id ? { ...t, pin: { ...t.pin, ...mapPt(t.pin) } } : t)),
     }))
     setCalibration(null)
     setTool('polygon')
@@ -105,13 +119,16 @@ export function PlanEditor({
     history.commit((d) => ({ ...d, floors: [...d.floors, f] }))
     onSelectFloor(f.id)
     setDrawWithoutPlan(false)
+    // nothing to select on an empty floor
+    setTool('polygon')
   }
 
   const deleteFloor = () => {
-    if (doc.floors.length < 2 || !confirm(`Delete "${floor.name}" and its ${floor.rooms.length} rooms?`)) return
     const remaining = doc.floors.filter((x) => x.id !== floor.id)
+    if (!remaining.length) return
     history.commit((d) => ({ ...d, floors: d.floors.filter((x) => x.id !== floor.id) }))
     onSelectFloor(remaining[0].id)
+    setConfirmDelete(false)
     setSettingsOpen(false)
   }
 
@@ -144,7 +161,7 @@ export function PlanEditor({
   }
 
   return (
-    <div className="flex h-dvh flex-col bg-stone-100">
+    <div className="flex h-(--app-h) animate-fade-in flex-col bg-stone-100">
       <input
         ref={fileRef} type="file" accept="image/*,application/pdf" className="hidden"
         onChange={(e) => {
@@ -155,7 +172,7 @@ export function PlanEditor({
       />
       {/* everything behind the start dialog is inert while it's open */}
       <div className="contents" inert={showStart}>
-      <header className="flex shrink-0 items-center gap-2 border-b border-stone-200 bg-white px-3 py-2 pt-[max(env(safe-area-inset-top),0.5rem)]">
+      <header className="flex shrink-0 items-center gap-2 border-b border-stone-200/70 bg-white px-3 pb-2 pt-safe">
         <FloorTabs
           floors={doc.floors}
           current={floor.id}
@@ -188,8 +205,8 @@ export function PlanEditor({
           onMessage={onMessage}
           commit={commitFloor}
           replace={replaceFloor}
-          checkpoint={history.checkpoint}
-          openTodoCount={openTodoCount}
+          checkpoint={checkpoint}
+          pins={pins}
         />
 
         <div className="pointer-events-none absolute inset-x-0 top-0 flex justify-center p-2">
@@ -222,7 +239,7 @@ export function PlanEditor({
               setSettingsOpen(false)
             }}
             onRenameFloor={(name) => history.commit((d) => updateFloor(d, floor.id, (f) => ({ ...f, name })), `floor-name:${floor.id}`)}
-            onDeleteFloor={deleteFloor}
+            onDeleteFloor={() => setConfirmDelete(true)}
             snap={snap}
             setSnap={setSnap}
             onClose={() => setSettingsOpen(false)}
@@ -241,26 +258,26 @@ export function PlanEditor({
       </div>
 
       {showStart && (
-        <div
-          role="dialog" aria-modal="true" aria-labelledby="start-title" {...dropTarget}
-          className="fixed inset-0 z-40 flex items-end justify-center bg-stone-900/50 p-3 pb-[max(env(safe-area-inset-bottom),0.75rem)] backdrop-blur-[2px] sm:items-center"
-        >
-          <div className="w-full max-w-sm rounded-2xl bg-white p-5 text-center shadow-2xl">
-            <h2 id="start-title" className="text-lg font-semibold">Trace your floor plan</h2>
-            <p className="mt-1 text-sm text-stone-500">
+        <Sheet title="Trace your floor plan">
+          <div {...dropTarget}>
+            <p className="mt-1.5 text-[15px] leading-relaxed text-stone-500 sm:text-sm">
               Upload a plan (photo, image or PDF) to trace your rooms on. You only need to do this once.
             </p>
-            <Button variant="primary" className="mt-4 w-full !py-2.5" onClick={() => fileRef.current?.click()}>
-              Upload floor plan
-            </Button>
-            <Button variant="ghost" className="mt-2 w-full" onClick={() => setDrawWithoutPlan(true)}>
-              Draw rooms without a plan
-            </Button>
-            <Button variant="ghost" className="mt-1 w-full !text-stone-400" onClick={onDone}>
-              Not now
-            </Button>
+            <div className="mt-5 flex flex-col gap-2">
+              <Button variant="primary" size="lg" onClick={() => fileRef.current?.click()}>Upload floor plan</Button>
+              <Button size="lg" onClick={() => setDrawWithoutPlan(true)}>Draw rooms without a plan</Button>
+              <Button variant="ghost" size="lg" onClick={onDone}>Not now</Button>
+            </div>
           </div>
-        </div>
+        </Sheet>
+      )}
+      {confirmDelete && (
+        <ConfirmDialog
+          title={`Delete “${floor.name}”?`} confirmLabel="Delete floor" danger
+          onConfirm={deleteFloor} onCancel={() => setConfirmDelete(false)}
+        >
+          Its {floor.rooms.length === 1 ? 'room goes' : `${floor.rooms.length} rooms go`} with it. To-dos that were on this floor are kept, without a location.
+        </ConfirmDialog>
       )}
     </div>
   )
@@ -275,24 +292,24 @@ function RoomCard({
   onClose: () => void
 }) {
   return (
-    <div className="pointer-events-auto w-full max-w-md rounded-xl border border-stone-300 bg-white p-2 shadow-md">
-      <div className="flex items-center gap-2">
+    <div className="pointer-events-auto w-full max-w-md animate-rise-in rounded-3xl bg-white p-2.5 shadow-[0_0_0_1px_rgba(0,0,0,0.05),0_8px_24px_-6px_rgba(0,0,0,0.25)]">
+      <div className="flex items-center gap-1.5">
         <input
-          value={room.name}
+          value={room.name} aria-label="Room name"
           onChange={(e) => onChange((r) => ({ ...r, name: e.target.value }), `name:${room.id}`)}
           className={`${inputClass} min-w-0 flex-1 font-medium`}
         />
-        <span className="shrink-0 text-xs tabular-nums text-stone-500">{fmtArea(area(room.points))}</span>
-        <Button variant="danger" onClick={onDelete}>Delete</Button>
-        <button onClick={onClose} className="rounded px-1.5 py-1 text-stone-400 hover:bg-stone-100 hover:text-stone-700" aria-label="Deselect">✕</button>
+        <span className="shrink-0 px-1 text-xs tabular-nums text-stone-500">{fmtArea(area(room.points))}</span>
+        <IconButton label="Delete room" onClick={onDelete} className="hover:!bg-red-50 hover:text-red-600"><TrashIcon /></IconButton>
+        <IconButton label="Deselect" onClick={onClose}><CloseIcon /></IconButton>
       </div>
-      <div className="mt-2 flex flex-wrap gap-2 px-0.5">
+      <div className="mt-2.5 flex flex-wrap gap-2 px-1 pb-0.5">
         {ROOM_COLORS.map((c) => (
           <button
-            key={c}
-            aria-label={`Colour ${c}`}
+            key={c} type="button"
+            aria-label={`Colour ${c}`} aria-pressed={room.color === c}
             onClick={() => onChange((r) => ({ ...r, color: c }))}
-            className={`h-6 w-6 rounded-full border ${room.color === c ? 'ring-2 ring-blue-500 ring-offset-1' : 'border-stone-300'}`}
+            className={`h-6 w-6 rounded-full ring-1 ring-inset ring-stone-900/10 transition-transform active:scale-90 ${room.color === c ? 'outline-2 outline-offset-2 outline-stone-900' : ''}`}
             style={{ background: c }}
           />
         ))}
